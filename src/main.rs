@@ -5,8 +5,10 @@ use core::cell::RefCell;
 use cortex_m::interrupt::Mutex;
 use cortex_m_rt::{entry, exception};
 use defmt_rtt as _;
+use dust_dds::transport::types::{LOCATOR_KIND_UDP_V4, Locator};
 use panic_probe as _;
 use smoltcp::socket::udp::{PacketMetadata, RecvError, SendError};
+use smoltcp::wire::IpAddress;
 use smoltcp::{iface::SocketStorage, time::Instant, wire::Ipv4Address};
 use stm32_eth::dma::{RxRingEntry, TxRingEntry};
 
@@ -16,6 +18,8 @@ mod udp_transport;
 
 use peripherals::setup_ethernet;
 use udp_transport::{MAX_PAYLOAD, PACKET_COUNT, setup_socket};
+
+use dds::MessageWriter;
 
 const IP_ADDRESS: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
 const SRC_MAC: [u8; 6] = [0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
@@ -47,12 +51,13 @@ fn main() -> ! {
         UDP_PORT,
         SRC_MAC,
     );
+    let mut writer = MessageWriter::new();
 
     defmt::info!("UDP echo listening at {}:{}", IP_ADDRESS, UDP_PORT);
 
     let mut echo_buf = [0u8; MAX_PAYLOAD];
     // 送信キューが満杯の場合も、次のpoll後に同じ返信を再試行する。
-    let mut pending_echo = None;
+    let mut pending_tx = None;
 
     loop {
         let time = cortex_m::interrupt::free(|cs| *TIME.borrow(cs).borrow());
@@ -61,29 +66,35 @@ fn main() -> ! {
 
         transport.poll(now, &mut eth_dma);
 
-        if pending_echo.is_none() {
-            match transport.try_recv(&mut echo_buf) {
-                Ok((len, endpoint)) => {
-                    defmt::info!("UDP received: {} bytes from {}", len, endpoint);
-                    pending_echo = Some((len, endpoint));
-                }
-                Err(RecvError::Truncated) => {
-                    defmt::warn!("UDP packet dropped: payload exceeds {} bytes", MAX_PAYLOAD);
-                }
-                Err(RecvError::Exhausted) => {}
+        match transport.try_recv(&mut echo_buf) {
+            Ok((len, endpoint)) => {
+                defmt::info!("UDP received: {} bytes from {}", len, endpoint);
+                let IpAddress::Ipv4(ipv4) = endpoint.addr;
+                let mut addr = [0u8; 16];
+                addr[12..16].copy_from_slice(&ipv4.octets());
+                let loc = Locator::new(LOCATOR_KIND_UDP_V4, endpoint.port.into(), addr);
+                writer.buffer_mut().copy_from_slice(&echo_buf);
+                writer.write(len, &[loc]);
             }
+            Err(RecvError::Truncated) => {
+                defmt::warn!("UDP packet dropped: payload exceeds {} bytes", MAX_PAYLOAD);
+            }
+            Err(RecvError::Exhausted) => {}
+        }
+        if pending_tx.is_none() {
+            pending_tx = writer.dequeue_tx();
         }
 
-        if let Some((len, endpoint)) = pending_echo {
-            match transport.try_send(endpoint, &echo_buf[..len]) {
+        if let Some(req) = pending_tx.as_ref() {
+            match transport.try_send(req.destination, req.payload()) {
                 Ok(()) => {
-                    defmt::info!("UDP echo queued: {} bytes to {}", len, endpoint);
-                    pending_echo = None;
+                    defmt::info!("UDP echo queued: {} bytes to {}", req.len, req.destination);
+                    pending_tx = None;
                 }
                 Err(SendError::BufferFull) => {}
                 Err(SendError::Unaddressable) => {
-                    defmt::warn!("UDP echo dropped: invalid destination {}", endpoint);
-                    pending_echo = None;
+                    defmt::warn!("UDP echo dropped: invalid destination {}", &req.destination);
+                    pending_tx = None;
                 }
             }
         }
