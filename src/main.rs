@@ -10,6 +10,7 @@ use smoltcp::socket::udp::{PacketMetadata, RecvError, SendError};
 use smoltcp::{iface::SocketStorage, time::Instant, wire::Ipv4Address};
 use stm32_eth::dma::{RxRingEntry, TxRingEntry};
 
+mod dds;
 mod peripherals;
 mod udp_transport;
 

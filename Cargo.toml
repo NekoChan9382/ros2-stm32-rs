@@ -18,6 +18,8 @@ fugit = "0.3"
 defmt = "0.3"
 defmt-rtt = "0.4"
 panic-probe = { version = "0.3", features = ["print-defmt"] }
+dust_dds = { version = "=0.16.0", default-features = false }
+heapless = { version = "0.9.3", default-features = false }
 
 [dev-dependencies]
 
