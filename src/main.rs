@@ -2,10 +2,12 @@
 #![no_main]
 
 use core::cell::RefCell;
+use core::mem::MaybeUninit;
 use cortex_m::interrupt::Mutex;
 use cortex_m_rt::{entry, exception};
 use defmt_rtt as _;
 use dust_dds::transport::types::{LOCATOR_KIND_UDP_V4, Locator};
+use embedded_alloc::LlffHeap;
 use panic_probe as _;
 use smoltcp::socket::udp::{PacketMetadata, RecvError, SendError};
 use smoltcp::wire::IpAddress;
@@ -24,12 +26,22 @@ use dds::MessageWriter;
 const IP_ADDRESS: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
 const SRC_MAC: [u8; 6] = [0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
 const UDP_PORT: u16 = 5000;
+const HEAP_SIZE: usize = 64 * 1024;
 
 static TIME: Mutex<RefCell<u64>> = Mutex::new(RefCell::new(0));
+
+#[global_allocator]
+static HEAP: LlffHeap = LlffHeap::empty();
+
+#[repr(C, align(8))]
+struct HeapMemory([MaybeUninit<u8>; HEAP_SIZE]);
+
+static mut HEAP_MEMORY: HeapMemory = HeapMemory([MaybeUninit::uninit(); HEAP_SIZE]);
 
 #[entry]
 fn main() -> ! {
     defmt::info!("Boot: entered main");
+    unsafe { HEAP.init((&raw mut HEAP_MEMORY).cast::<u8>() as usize, HEAP_SIZE) }
     // クロック、GPIO、Ethernet、smoltcpを初期化する
     let mut rx_ring: [RxRingEntry; 4] = Default::default();
     let mut tx_ring: [TxRingEntry; 4] = Default::default();
