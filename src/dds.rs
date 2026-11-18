@@ -1,4 +1,13 @@
-use dust_dds::transport::interface::WriteMessage;
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec;
+use core::cell::RefCell;
+use cortex_m::interrupt::Mutex;
+use dust_dds::transport::interface::{
+    RtpsTransportParticipant, TransportDataReceiver, TransportParticipantFactory, WriteMessage,
+};
 use dust_dds::transport::types::{LOCATOR_KIND_UDP_V4, Locator};
 use heapless::spsc::Queue;
 use smoltcp::wire::{IpEndpoint, Ipv4Address};
@@ -30,9 +39,23 @@ impl TxRequest {
     }
 }
 
+pub struct TransportIo {
+    tx: Queue<TxRequest, TX_QUEUE_LEN>,
+    receiver: Option<TransportDataReceiver>,
+}
+impl TransportIo {
+    pub fn new() -> Self {
+        Self {
+            tx: Queue::new(),
+            receiver: None,
+        }
+    }
+}
+pub type SharedTransportIo = Arc<Mutex<RefCell<TransportIo>>>;
+
 pub struct MessageWriter {
     buffer: [u8; 512],
-    tx: Queue<TxRequest, TX_QUEUE_LEN>,
+    io: SharedTransportIo,
     err_count: u16,
 }
 
@@ -53,27 +76,24 @@ impl WriteMessage for MessageWriter {
             let Some(req) = TxRequest::new(dest, payload) else {
                 continue;
             };
-            match self.tx.enqueue(req) {
-                Ok(_) => {
-                    continue;
-                }
-                Err(_) => {
-                    self.err_count += 1;
-                }
+            let res =
+                cortex_m::interrupt::free(|cs| self.io.borrow(cs).borrow_mut().tx.enqueue(req));
+            if res.is_err() {
+                self.err_count += 1;
             }
         }
     }
 }
 impl MessageWriter {
-    pub fn new() -> Self {
+    pub fn new(io: SharedTransportIo) -> Self {
         Self {
             buffer: [0; 512],
-            tx: Queue::new(),
+            io: io,
             err_count: 0,
         }
     }
     pub fn dequeue_tx(&mut self) -> Option<TxRequest> {
-        self.tx.dequeue()
+        cortex_m::interrupt::free(|cs| self.io.borrow(cs).borrow_mut().tx.dequeue())
     }
     pub fn write(&mut self, len: usize, locators: &[Locator]) {
         self.write_message(len, locators)

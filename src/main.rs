@@ -1,6 +1,9 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::sync::Arc;
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
 use cortex_m::interrupt::Mutex;
@@ -22,6 +25,9 @@ use peripherals::setup_ethernet;
 use udp_transport::{MAX_PAYLOAD, PACKET_COUNT, setup_socket};
 
 use dds::MessageWriter;
+use dds::SharedTransportIo;
+
+use crate::dds::TransportIo;
 
 const IP_ADDRESS: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
 const SRC_MAC: [u8; 6] = [0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
@@ -63,7 +69,9 @@ fn main() -> ! {
         UDP_PORT,
         SRC_MAC,
     );
-    let mut writer = MessageWriter::new();
+
+    let io: SharedTransportIo = Arc::new(Mutex::new(RefCell::new(TransportIo::new())));
+    let mut writer = MessageWriter::new(Arc::clone(&io));
 
     defmt::info!("UDP echo listening at {}:{}", IP_ADDRESS, UDP_PORT);
 
