@@ -12,7 +12,7 @@ use defmt_rtt as _;
 use dust_dds::transport::types::{LOCATOR_KIND_UDP_V4, Locator};
 use embedded_alloc::LlffHeap;
 use panic_probe as _;
-use smoltcp::socket::udp::{PacketMetadata, RecvError, SendError};
+use smoltcp::socket::udp::{RecvError, SendError};
 use smoltcp::wire::IpAddress;
 use smoltcp::{iface::SocketStorage, time::Instant, wire::Ipv4Address};
 use stm32_eth::dma::{RxRingEntry, TxRingEntry};
@@ -22,7 +22,9 @@ mod peripherals;
 mod udp_transport;
 
 use peripherals::setup_ethernet;
-use udp_transport::{MAX_PAYLOAD, PACKET_COUNT, setup_socket};
+use udp_transport::{
+    DdsSocketKinds, MAX_PAYLOAD, SOCKET_COUNT, USER_UNICAST_PORT, UdpBuffer, setup_socket,
+};
 
 use dds::MessageWriter;
 use dds::SharedTransportIo;
@@ -31,7 +33,6 @@ use crate::dds::TransportIo;
 
 const IP_ADDRESS: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
 const SRC_MAC: [u8; 6] = [0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
-const UDP_PORT: u16 = 5000;
 const HEAP_SIZE: usize = 64 * 1024;
 
 static TIME: Mutex<RefCell<u64>> = Mutex::new(RefCell::new(0));
@@ -51,29 +52,23 @@ fn main() -> ! {
     // クロック、GPIO、Ethernet、smoltcpを初期化する
     let mut rx_ring: [RxRingEntry; 4] = Default::default();
     let mut tx_ring: [TxRingEntry; 4] = Default::default();
-    let mut rx_meta = [PacketMetadata::EMPTY; PACKET_COUNT];
-    let mut tx_meta = [PacketMetadata::EMPTY; PACKET_COUNT];
-    let mut rx_data = [0u8; MAX_PAYLOAD * PACKET_COUNT];
-    let mut tx_data = [0u8; MAX_PAYLOAD * PACKET_COUNT];
-    let mut storage = [SocketStorage::EMPTY];
+    let mut buffers = core::array::from_fn(|_| UdpBuffer::new());
+    let mut storage = [SocketStorage::EMPTY; SOCKET_COUNT];
 
     let mut eth_dma = setup_ethernet(&mut rx_ring, &mut tx_ring);
     let mut transport = setup_socket(
         &mut eth_dma,
+        &mut buffers,
         &mut storage,
-        &mut rx_meta,
-        &mut tx_meta,
-        &mut rx_data,
-        &mut tx_data,
         IP_ADDRESS,
-        UDP_PORT,
         SRC_MAC,
     );
 
     let io: SharedTransportIo = Arc::new(Mutex::new(RefCell::new(TransportIo::new())));
     let mut writer = MessageWriter::new(Arc::clone(&io));
 
-    defmt::info!("UDP echo listening at {}:{}", IP_ADDRESS, UDP_PORT);
+    let echo_socket = DdsSocketKinds::UserUnicast;
+    defmt::info!("UDP echo listening at {}:{}", IP_ADDRESS, USER_UNICAST_PORT);
 
     let mut echo_buf = [0u8; MAX_PAYLOAD];
     // 送信キューが満杯の場合も、次のpoll後に同じ返信を再試行する。
@@ -86,7 +81,7 @@ fn main() -> ! {
 
         transport.poll(now, &mut eth_dma);
 
-        match transport.try_recv(&mut echo_buf) {
+        match transport.try_recv(&mut echo_buf, &echo_socket) {
             Ok((len, endpoint)) => {
                 defmt::info!("UDP received: {} bytes from {}", len, endpoint);
                 let IpAddress::Ipv4(ipv4) = endpoint.addr;
@@ -106,7 +101,7 @@ fn main() -> ! {
         }
 
         if let Some(req) = pending_tx.as_ref() {
-            match transport.try_send(req.destination, req.payload()) {
+            match transport.try_send(req.destination, req.payload(), &echo_socket) {
                 Ok(()) => {
                     defmt::info!("UDP echo queued: {} bytes to {}", req.len, req.destination);
                     pending_tx = None;

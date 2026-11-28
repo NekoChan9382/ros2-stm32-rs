@@ -103,6 +103,44 @@ impl MessageWriter {
     }
 }
 
+pub struct UdpParticipantFactory {
+    ip: Ipv4Address,
+    io: SharedTransportIo,
+}
+
+impl TransportParticipantFactory for UdpParticipantFactory {
+    fn create_participant(
+        &self,
+        domain_id: i32,
+        data_receiver: TransportDataReceiver,
+    ) -> RtpsTransportParticipant {
+        cortex_m::interrupt::free(|cs| {
+            let mut io = self.io.borrow(cs).borrow_mut();
+
+            assert!(io.receiver.is_none(), "Only one participant supported");
+            io.receiver = Some(data_receiver);
+        });
+
+        RtpsTransportParticipant {
+            message_writer: Box::new(MessageWriter::new(self.io.clone())),
+
+            default_unicast_locator_list: vec![ip_to_locator(self.ip, 7411)],
+
+            metatraffic_unicast_locator_list: vec![ip_to_locator(self.ip, 7410)],
+
+            metatraffic_multicast_locator_list: vec![ip_to_locator(
+                Ipv4Address::new(239, 255, 0, 1),
+                7400,
+            )],
+
+            default_multicast_locator_list: vec![],
+
+            // 初期値。送信バッファにはRTPSヘッダ分の余裕も必要。
+            fragment_size: 1024,
+        }
+    }
+}
+
 fn locator_to_endpoint(locator: &Locator) -> Option<IpEndpoint> {
     if locator.kind() != LOCATOR_KIND_UDP_V4 {
         return None;
@@ -119,4 +157,9 @@ fn locator_to_endpoint(locator: &Locator) -> Option<IpEndpoint> {
         return None;
     }
     Some(IpEndpoint::new(ip.into(), port))
+}
+fn ip_to_locator(ip: Ipv4Address, port: u32) -> Locator {
+    let mut addr = [0u8; 16];
+    addr.copy_from_slice(&ip.octets());
+    Locator::new(LOCATOR_KIND_UDP_V4, port, addr)
 }
