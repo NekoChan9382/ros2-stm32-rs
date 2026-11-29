@@ -41,7 +41,7 @@ impl TxRequest {
 
 pub struct TransportIo {
     tx: Queue<TxRequest, TX_QUEUE_LEN>,
-    receiver: Option<TransportDataReceiver>,
+    pub receiver: Option<TransportDataReceiver>,
 }
 impl TransportIo {
     pub fn new() -> Self {
