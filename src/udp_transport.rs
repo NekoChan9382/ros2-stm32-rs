@@ -1,6 +1,7 @@
 use smoltcp::socket::udp::{PacketBuffer, PacketMetadata};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage},
+    phy::Device,
     time::Instant,
     wire::{EthernetAddress, IpCidr, Ipv4Address, Ipv4Cidr},
 };
@@ -8,7 +9,6 @@ use smoltcp::{
     socket::udp::{RecvError, SendError, Socket},
     wire::IpEndpoint,
 };
-use stm32_eth::dma::EthernetDMA;
 
 pub const MAX_PAYLOAD: usize = 512;
 pub const PACKET_COUNT: usize = 4;
@@ -91,13 +91,13 @@ impl<'a> UdpTransport<'a> {
 
         Ok((len, metadata.endpoint))
     }
-    pub fn poll(&mut self, now: Instant, dma: &mut EthernetDMA<'_, '_>) {
-        self.interface.poll(now, dma, &mut self.sockets);
+    pub fn poll(&mut self, now: Instant, device: &mut impl Device) {
+        self.interface.poll(now, device, &mut self.sockets);
     }
 }
 
 pub fn setup_socket<'a>(
-    eth_dma: &mut EthernetDMA<'_, '_>,
+    device: &mut impl Device,
     buffers: &'a mut [UdpBuffer; SOCKET_COUNT],
     storages: &'a mut [SocketStorage<'a>; SOCKET_COUNT],
     addr: Ipv4Address,
@@ -107,7 +107,7 @@ pub fn setup_socket<'a>(
     let mut config = Config::new(mac.into());
     config.random_seed = 0x1234_5678; // 初期確認用
 
-    let mut iface = Interface::new(config, eth_dma, Instant::ZERO);
+    let mut iface = Interface::new(config, device, Instant::ZERO);
 
     iface.update_ip_addrs(|addrs| {
         addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(addr, 24))).unwrap();

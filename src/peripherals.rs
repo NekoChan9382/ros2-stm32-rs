@@ -1,95 +1,94 @@
-use fugit::RateExtU32;
+use core::task::{Context, Waker};
 
-use stm32_eth::EthPins;
-use stm32_eth::dma::{EthernetDMA, RxRingEntry, TxRingEntry};
-use stm32_eth::hal::{gpio::GpioExt, rcc::RccExt};
-use stm32_eth::stm32::Peripherals;
-use stm32_eth::{
-    PartsIn,
-    hal::{gpio::*, rcc::Clocks},
+use embassy_net_driver::Driver;
+use embassy_stm32::{
+    Peripherals, bind_interrupts,
+    eth::{Ethernet, InterruptHandler, PacketQueue},
+    rcc::{APBPrescaler, Pll, PllMul, PllPDiv, PllPreDiv, PllSource, Sysclk},
+};
+use smoltcp::{
+    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+    time::Instant,
 };
 
-struct Gpio {
-    pub gpioa: gpioa::Parts,
-    pub gpiob: gpiob::Parts,
-    pub gpioc: gpioc::Parts,
-    pub gpiog: gpiog::Parts,
+bind_interrupts!(struct EthIrqs {
+    ETH => InterruptHandler;
+});
+
+pub fn init() -> Peripherals {
+    let mut config = embassy_stm32::Config::default();
+    // HSI 16 MHz / 8 * 192 / 4 = 96 MHz.
+    config.rcc.pll_src = PllSource::HSI;
+    config.rcc.pll = Some(Pll {
+        prediv: PllPreDiv::DIV8,
+        mul: PllMul::MUL192,
+        divp: Some(PllPDiv::DIV4),
+        divq: None,
+        divr: None,
+    });
+    config.rcc.sys = Sysclk::PLL1_P;
+    config.rcc.apb1_pre = APBPrescaler::DIV2;
+    embassy_stm32::init(config)
 }
 
-type RefClk = PA1<Input>;
-type Crs = PA7<Input>;
-type TxEn = PG11<Input>;
-type TxD0 = PG13<Input>;
-type TxD1 = PB13<Input>;
-type RxD0 = PC4<Input>;
-type RxD1 = PC5<Input>;
-
-pub fn setup_ethernet<'rx, 'tx>(
-    rx_ring: &'rx mut [RxRingEntry],
-    tx_ring: &'tx mut [TxRingEntry],
-) -> EthernetDMA<'rx, 'tx> {
-    let p = Peripherals::take().unwrap();
-    let mut cp = cortex_m::Peripherals::take().unwrap();
-    let (clocks, eth_pins, ethernet) = setup_peripherals(p);
-    defmt::info!("Clock/GPIO ready: HCLK={} Hz", clocks.hclk().raw());
-
-    cp.SYST
-        .set_clock_source(cortex_m::peripheral::syst::SystClkSource::Core);
-    cp.SYST.set_reload(clocks.hclk().raw() / 1000 - 1);
-    cp.SYST.clear_current();
-    cp.SYST.enable_counter();
-    cp.SYST.enable_interrupt();
-
-    defmt::info!("Ethernet initialization starting");
-    let stm32_eth::Parts {
-        dma: eth_dma,
-        mac: _,
-        ptp: _,
-    } = stm32_eth::new(
-        ethernet,
-        &mut rx_ring[..],
-        &mut tx_ring[..],
-        clocks,
-        eth_pins,
-    )
-    .unwrap();
-    defmt::info!("Ethernet initialization complete");
-    eth_dma
-}
-
-fn setup_peripherals(
+pub fn setup_ethernet<'a>(
     p: Peripherals,
-) -> (
-    Clocks,
-    EthPins<RefClk, Crs, TxEn, TxD0, TxD1, RxD0, RxD1>,
-    PartsIn,
-) {
-    let ethernet = PartsIn {
-        dma: p.ETHERNET_DMA,
-        mac: p.ETHERNET_MAC,
-        mmc: p.ETHERNET_MMC,
-        ptp: p.ETHERNET_PTP,
-    };
-    let rcc = p.RCC.constrain();
+    queue: &'a mut PacketQueue<4, 4>,
+    mac: [u8; 6],
+) -> impl Device + 'a {
+    let ethernet = Ethernet::new(
+        queue, p.ETH, EthIrqs, p.PA1, p.PA7, p.PC4, p.PC5, p.PG13, p.PB13, p.PG11, mac, p.ETH_SMA,
+        p.PA2, p.PC1,
+    );
 
-    let clocks = rcc.cfgr.sysclk(96.MHz()).hclk(96.MHz()).freeze();
+    SmoltcpDevice(ethernet)
+}
 
-    let gpio = Gpio {
-        gpioa: p.GPIOA.split(),
-        gpiob: p.GPIOB.split(),
-        gpioc: p.GPIOC.split(),
-        gpiog: p.GPIOG.split(),
-    };
+struct SmoltcpDevice<D>(D);
+struct SmoltcpRx<T>(T);
+struct SmoltcpTx<T>(T);
 
-    let eth_pins = EthPins {
-        ref_clk: gpio.gpioa.pa1,
-        crs: gpio.gpioa.pa7,
-        tx_en: gpio.gpiog.pg11,
-        tx_d0: gpio.gpiog.pg13,
-        tx_d1: gpio.gpiob.pb13,
-        rx_d0: gpio.gpioc.pc4,
-        rx_d1: gpio.gpioc.pc5,
-    };
+impl<D: Driver> Device for SmoltcpDevice<D> {
+    type RxToken<'a>
+        = SmoltcpRx<D::RxToken<'a>>
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = SmoltcpTx<D::TxToken<'a>>
+    where
+        Self: 'a;
 
-    (clocks, eth_pins, ethernet)
+    fn receive(&mut self, _now: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        // The network task polls on a timer, so the driver does not need to wake it.
+        let mut cx = Context::from_waker(Waker::noop());
+        self.0
+            .receive(&mut cx)
+            .map(|(rx, tx)| (SmoltcpRx(rx), SmoltcpTx(tx)))
+    }
+
+    fn transmit(&mut self, _now: Instant) -> Option<Self::TxToken<'_>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        self.0.transmit(&mut cx).map(SmoltcpTx)
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let driver = self.0.capabilities();
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = driver.max_transmission_unit;
+        caps.max_burst_size = driver.max_burst_size;
+        caps
+    }
+}
+
+impl<T: embassy_net_driver::RxToken> RxToken for SmoltcpRx<T> {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        self.0.consume(|frame| f(frame))
+    }
+}
+
+impl<T: embassy_net_driver::TxToken> TxToken for SmoltcpTx<T> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        self.0.consume(len, f)
+    }
 }
