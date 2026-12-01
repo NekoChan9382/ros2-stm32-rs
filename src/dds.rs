@@ -4,25 +4,26 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use core::cell::RefCell;
+use core::net::{Ipv4Addr, SocketAddrV4};
 use cortex_m::interrupt::Mutex;
+use dust_dds::runtime::{Clock, DdsRuntime};
 use dust_dds::transport::interface::{
     RtpsTransportParticipant, TransportDataReceiver, TransportParticipantFactory, WriteMessage,
 };
 use dust_dds::transport::types::{LOCATOR_KIND_UDP_V4, Locator};
 use heapless::spsc::Queue;
-use smoltcp::wire::{IpEndpoint, Ipv4Address};
 
 const MAX_DATAGRAM: usize = 1472; // 初期設計値。RTPSの設定と合わせて決める
 const TX_QUEUE_LEN: usize = 4;
 
 pub struct TxRequest {
-    pub destination: IpEndpoint,
+    pub destination: SocketAddrV4,
     pub len: usize,
     payload: [u8; MAX_DATAGRAM],
 }
 
 impl TxRequest {
-    fn new(destination: IpEndpoint, payload: &[u8]) -> Option<Self> {
+    fn new(destination: SocketAddrV4, payload: &[u8]) -> Option<Self> {
         if payload.len() > MAX_DATAGRAM {
             return None;
         }
@@ -104,7 +105,7 @@ impl MessageWriter {
 }
 
 pub struct UdpParticipantFactory {
-    ip: Ipv4Address,
+    ip: Ipv4Addr,
     io: SharedTransportIo,
 }
 
@@ -129,7 +130,7 @@ impl TransportParticipantFactory for UdpParticipantFactory {
             metatraffic_unicast_locator_list: vec![ip_to_locator(self.ip, 7410)],
 
             metatraffic_multicast_locator_list: vec![ip_to_locator(
-                Ipv4Address::new(239, 255, 0, 1),
+                Ipv4Addr::new(239, 255, 0, 1),
                 7400,
             )],
 
@@ -141,7 +142,7 @@ impl TransportParticipantFactory for UdpParticipantFactory {
     }
 }
 
-fn locator_to_endpoint(locator: &Locator) -> Option<IpEndpoint> {
+fn locator_to_endpoint(locator: &Locator) -> Option<SocketAddrV4> {
     if locator.kind() != LOCATOR_KIND_UDP_V4 {
         return None;
     }
@@ -152,14 +153,14 @@ fn locator_to_endpoint(locator: &Locator) -> Option<IpEndpoint> {
     }
 
     let addr = locator.address();
-    let ip = Ipv4Address::new(addr[12], addr[13], addr[14], addr[15]);
-    if ip == Ipv4Address::UNSPECIFIED {
+    let ip = Ipv4Addr::new(addr[12], addr[13], addr[14], addr[15]);
+    if ip == Ipv4Addr::UNSPECIFIED {
         return None;
     }
-    Some(IpEndpoint::new(ip.into(), port))
+    Some(SocketAddrV4::new(ip.into(), port))
 }
-fn ip_to_locator(ip: Ipv4Address, port: u32) -> Locator {
+fn ip_to_locator(ip: Ipv4Addr, port: u32) -> Locator {
     let mut addr = [0u8; 16];
-    addr.copy_from_slice(&ip.octets());
+    addr[12..].copy_from_slice(&ip.octets());
     Locator::new(LOCATOR_KIND_UDP_V4, port, addr)
 }
