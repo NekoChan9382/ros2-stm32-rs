@@ -27,10 +27,10 @@ mod udp_transport;
 use peripherals::{EthDevice, setup_ethernet};
 use udp_transport::{MAX_PAYLOAD, SOCKET_COUNT, UdpBuffer, setup_socket};
 
-use dds::MessageWriter;
-use dds::SharedTransportIo;
+use dds::io::MessageWriter;
+use dds::io::SharedTransportIo;
 
-use crate::dds::TransportIo;
+use crate::dds::io::TransportIo;
 
 const IP_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const SRC_MAC: [u8; 6] = [0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
