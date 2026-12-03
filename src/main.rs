@@ -18,7 +18,7 @@ use embassy_executor::Spawner;
 use embassy_futures::join;
 use embassy_net::udp::RecvError;
 use embassy_net::udp::UdpSocket;
-use embassy_net::{Config, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4};
+use embassy_net::{Config, IpEndpoint, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4};
 use embassy_stm32::eth::PacketQueue;
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
@@ -34,10 +34,7 @@ mod udp_transport;
 use peripherals::{EthDevice, setup_ethernet};
 use udp_transport::{MAX_PAYLOAD, SOCKET_COUNT, UdpBuffer, setup_socket};
 
-use dds::io::MessageWriter;
-use dds::io::SharedTransportIo;
-
-use crate::dds::io::{TransportIo, UdpParticipantFactory};
+use crate::dds::io::{SharedTransportIo, TransportIo, UdpParticipantFactory, next_tx};
 use crate::dds::runtime::EmbassyDdsRuntime;
 
 const IP_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
@@ -85,13 +82,13 @@ async fn main(spawner: Spawner) {
         NET_RESOURCES.init_with(StackResources::new),
         SEED,
     );
+    let io: SharedTransportIo = Arc::new(Mutex::new(RefCell::new(TransportIo::new())));
     spawner.spawn(net_runner_task(runner).unwrap());
-    spawner.spawn(network_task(stack, &SOCKET_READY).unwrap());
+    spawner.spawn(network_task(stack, &SOCKET_READY, Arc::clone(&io)).unwrap());
 
     // Wait until socket is ready
     SOCKET_READY.wait().await;
 
-    let io: SharedTransportIo = Arc::new(Mutex::new(RefCell::new(TransportIo::new())));
     let factory = UdpParticipantFactory::new(IP_ADDRESS, Arc::clone(&io));
     let runtime = EmbassyDdsRuntime::new(spawner.make_send());
     let config = DustDdsConfiguration::default();
@@ -125,34 +122,53 @@ async fn net_runner_task(mut runner: Runner<'static, EthDevice<'static>>) {
 async fn network_task(
     stack: Stack<'static>,
     signal: &'static Signal<CriticalSectionRawMutex, bool>,
+    io: SharedTransportIo,
 ) {
     stack.wait_link_up().await;
     stack.wait_config_up().await;
     let mut buffers = [UdpBuffer::new(); SOCKET_COUNT];
     let sockets = setup_socket(stack, &mut buffers);
     signal.signal(true);
-    defmt::info!("UDP Echo Listening");
+    defmt::info!("DDS UDP sockets ready");
 
-    join::join3(
+    join::join4(
         forward_udp_rx(&sockets.discovery_multicast),
         forward_udp_rx(&sockets.discovery_unicast),
         forward_udp_rx(&sockets.user_unicast),
+        forward_udp_tx(&sockets.discovery_unicast, &io),
     )
     .await;
 }
 
+async fn forward_udp_tx(socket: &UdpSocket<'_>, io: &SharedTransportIo) {
+    loop {
+        let request = next_tx(io).await;
+        let destination = IpEndpoint::from(request.destination);
+        if let Err(err) = socket.send_to(request.payload(), destination).await {
+            defmt::warn!("DDS UDP send to {} failed: {:?}", destination, err);
+        }
+    }
+}
+
 async fn forward_udp_rx(socket: &UdpSocket<'_>) {
+    let local_port = socket.endpoint().port;
     let mut buf = [0u8; MAX_PAYLOAD];
     loop {
         match socket.recv_from(&mut buf).await {
-            Ok((len, _peer)) => {
+            Ok((len, peer)) => {
+                defmt::info!(
+                    "UDP RX port={} from={} len={}",
+                    local_port,
+                    peer.endpoint,
+                    len
+                );
                 let packet = buf[..len].to_vec();
                 if DDS_RX.try_send(packet).is_err() {
                     defmt::warn!("DDS RX queue full");
                 }
             }
             Err(RecvError::Truncated) => {
-                defmt::warn!("DDS UDP datagram truncated");
+                defmt::warn!("DDS UDP datagram truncated on port {}", local_port);
             }
         }
     }

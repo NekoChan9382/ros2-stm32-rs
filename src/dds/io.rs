@@ -6,31 +6,33 @@ use alloc::vec;
 use core::cell::RefCell;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use cortex_m::interrupt::Mutex;
-use dust_dds::runtime::{Clock, DdsRuntime};
 use dust_dds::transport::interface::{
     RtpsTransportParticipant, TransportDataReceiver, TransportParticipantFactory, WriteMessage,
 };
 use dust_dds::transport::types::{LOCATOR_KIND_UDP_V4, Locator};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use heapless::spsc::Queue;
 
-const MAX_DATAGRAM: usize = 1472; // 初期設計値。RTPSの設定と合わせて決める
+use crate::udp_transport::MAX_PAYLOAD;
+
 const TX_QUEUE_LEN: usize = 4;
+static DDS_TX_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub struct TxRequest {
     pub destination: SocketAddrV4,
     pub len: usize,
-    payload: [u8; MAX_DATAGRAM],
+    payload: [u8; MAX_PAYLOAD],
 }
 
 impl TxRequest {
     fn new(destination: SocketAddrV4, payload: &[u8]) -> Option<Self> {
-        if payload.len() > MAX_DATAGRAM {
+        if payload.len() > MAX_PAYLOAD {
             return None;
         }
         let mut req = Self {
             destination: destination,
             len: payload.len(),
-            payload: [0; MAX_DATAGRAM],
+            payload: [0; MAX_PAYLOAD],
         };
         req.payload[..payload.len()].copy_from_slice(payload);
         Some(req)
@@ -54,10 +56,19 @@ impl TransportIo {
 }
 pub type SharedTransportIo = Arc<Mutex<RefCell<TransportIo>>>;
 
+pub async fn next_tx(io: &SharedTransportIo) -> TxRequest {
+    loop {
+        let request = cortex_m::interrupt::free(|cs| io.borrow(cs).borrow_mut().tx.dequeue());
+        if let Some(request) = request {
+            return request;
+        }
+        DDS_TX_READY.wait().await;
+    }
+}
+
 pub struct MessageWriter {
-    buffer: [u8; 512],
+    buffer: [u8; MAX_PAYLOAD],
     io: SharedTransportIo,
-    err_count: u16,
 }
 
 impl WriteMessage for MessageWriter {
@@ -65,11 +76,10 @@ impl WriteMessage for MessageWriter {
         &mut self.buffer[..]
     }
     fn write_message(&mut self, len: usize, locators: &[Locator]) {
-        if len > 512 {
+        let Some(payload) = self.buffer.get(..len) else {
             defmt::warn!("out of range");
             return;
-        }
-        let payload = &self.buffer[..len];
+        };
         for locator in locators {
             let Some(dest) = locator_to_endpoint(locator) else {
                 continue;
@@ -79,25 +89,24 @@ impl WriteMessage for MessageWriter {
             };
             let res =
                 cortex_m::interrupt::free(|cs| self.io.borrow(cs).borrow_mut().tx.enqueue(req));
-            if res.is_err() {
-                self.err_count += 1;
+            if res.is_ok() {
+                DDS_TX_READY.signal(());
+            } else {
+                defmt::warn!("DDS TX queue full");
             }
         }
     }
 }
+
 impl MessageWriter {
     pub fn new(io: SharedTransportIo) -> Self {
         Self {
-            buffer: [0; 512],
-            io: io,
-            err_count: 0,
+            buffer: [0; MAX_PAYLOAD],
+            io,
         }
     }
-    pub fn dequeue_tx(&mut self) -> Option<TxRequest> {
-        cortex_m::interrupt::free(|cs| self.io.borrow(cs).borrow_mut().tx.dequeue())
-    }
     pub fn write(&mut self, len: usize, locators: &[Locator]) {
-        self.write_message(len, locators)
+        self.write_message(len, locators);
     }
     pub fn buffer_mut(&mut self) -> &mut [u8] {
         self.write_buffer_mut()
