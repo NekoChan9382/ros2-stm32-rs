@@ -935,6 +935,7 @@ dependencies = [
  "defmt-rtt",
  "dust_dds",
  "embassy-executor",
+ "embassy-futures",
  "embassy-net",
  "embassy-stm32",
  "embassy-sync",

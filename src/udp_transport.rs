@@ -5,7 +5,7 @@ use embassy_net::{
     udp::{BindError, PacketMetadata, UdpSocket},
 };
 
-pub const MAX_PAYLOAD: usize = 512;
+pub const MAX_PAYLOAD: usize = 1472;
 const PACKET_COUNT: usize = 4;
 pub const SOCKET_COUNT: usize = 3;
 

@@ -15,10 +15,14 @@ use dust_dds::dds_async::domain_participant_factory::DomainParticipantFactoryAsy
 use dust_dds::dds_async::domain_participant_listener::DomainParticipantListener;
 use dust_dds::infrastructure::qos::QosKind;
 use embassy_executor::Spawner;
+use embassy_futures::join;
 use embassy_net::udp::RecvError;
+use embassy_net::udp::UdpSocket;
 use embassy_net::{Config, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4};
 use embassy_stm32::eth::PacketQueue;
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
+};
 use embedded_alloc::LlffHeap;
 use panic_probe as _;
 use static_cell::StaticCell;
@@ -45,6 +49,8 @@ const HOST_ID: [u8; 4] = IP_ADDRESS.octets();
 
 const HEAP_SIZE: usize = 64 * 1024;
 
+static SOCKET_READY: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
 static DDS_RX: Channel<CriticalSectionRawMutex, Vec<u8>, 4> = Channel::new();
 static ETH_QUEUE: StaticCell<PacketQueue<4, 4>> = StaticCell::new();
 static NET_RESOURCES: StaticCell<StackResources<SOCKET_COUNT>> = StaticCell::new();
@@ -65,14 +71,6 @@ async fn main(spawner: Spawner) {
     defmt::info!("Boot: entered main");
     unsafe { HEAP.init((&raw mut HEAP_MEMORY).cast::<u8>() as usize, HEAP_SIZE) }
 
-    let io: SharedTransportIo = Arc::new(Mutex::new(RefCell::new(TransportIo::new())));
-    let factory = UdpParticipantFactory::new(IP_ADDRESS, io);
-    let runtime = EmbassyDdsRuntime::new(spawner.make_send());
-    let config = DustDdsConfiguration::default();
-    let domain = DomainParticipantFactoryAsync::new(runtime, APP_ID, HOST_ID, factory, config);
-    let participant = domain.create_participant(0, QosKind::Default, None::<NoListener>, &[]);
-    defmt::info!("Participant initialized");
-
     let peripherals = peripherals::init();
     let ethernet = setup_ethernet(peripherals, ETH_QUEUE.init_with(PacketQueue::new), SRC_MAC);
     let config = Config::ipv4_static(StaticConfigV4 {
@@ -87,28 +85,68 @@ async fn main(spawner: Spawner) {
         NET_RESOURCES.init_with(StackResources::new),
         SEED,
     );
-    spawner.spawn(dds_rx_task(runner).unwrap());
-    spawner.spawn(network_task(stack).unwrap());
+    spawner.spawn(net_runner_task(runner).unwrap());
+    spawner.spawn(network_task(stack, &SOCKET_READY).unwrap());
+
+    // Wait until socket is ready
+    SOCKET_READY.wait().await;
+
+    let io: SharedTransportIo = Arc::new(Mutex::new(RefCell::new(TransportIo::new())));
+    let factory = UdpParticipantFactory::new(IP_ADDRESS, Arc::clone(&io));
+    let runtime = EmbassyDdsRuntime::new(spawner.make_send());
+    let config = DustDdsConfiguration::default();
+    let domain = DomainParticipantFactoryAsync::new(runtime, APP_ID, HOST_ID, factory, config);
+    let _participant = domain
+        .create_participant(0, QosKind::Default, None::<NoListener>, &[])
+        .await
+        .expect("Participant initialization failed");
+    defmt::info!("Participant initialized");
+
+    spawner.spawn(dds_rx_task(Arc::clone(&io)).unwrap());
 }
 
 #[embassy_executor::task]
-async fn dds_rx_task(mut runner: Runner<'static, EthDevice<'static>>) {
+async fn dds_rx_task(io: SharedTransportIo) {
+    loop {
+        let packet = DDS_RX.receive().await;
+        let receiver = cortex_m::interrupt::free(|cs| io.borrow(cs).borrow_mut().receiver.clone());
+        if let Some(receiver) = receiver {
+            receiver.receive_message(packet).await;
+        }
+    }
+}
+
+#[embassy_executor::task]
+async fn net_runner_task(mut runner: Runner<'static, EthDevice<'static>>) {
     runner.run().await;
 }
 
 #[embassy_executor::task]
-async fn network_task(stack: Stack<'static>) {
+async fn network_task(
+    stack: Stack<'static>,
+    signal: &'static Signal<CriticalSectionRawMutex, bool>,
+) {
     stack.wait_link_up().await;
     stack.wait_config_up().await;
     let mut buffers = [UdpBuffer::new(); SOCKET_COUNT];
     let sockets = setup_socket(stack, &mut buffers);
+    signal.signal(true);
     defmt::info!("UDP Echo Listening");
 
-    let mut received_buf = [0u8; MAX_PAYLOAD];
+    join::join3(
+        forward_udp_rx(&sockets.discovery_multicast),
+        forward_udp_rx(&sockets.discovery_unicast),
+        forward_udp_rx(&sockets.user_unicast),
+    )
+    .await;
+}
+
+async fn forward_udp_rx(socket: &UdpSocket<'_>) {
+    let mut buf = [0u8; MAX_PAYLOAD];
     loop {
-        match sockets.user_unicast.recv_from(&mut received_buf).await {
+        match socket.recv_from(&mut buf).await {
             Ok((len, _peer)) => {
-                let packet = received_buf[..len].to_vec();
+                let packet = buf[..len].to_vec();
                 if DDS_RX.try_send(packet).is_err() {
                     defmt::warn!("DDS RX queue full");
                 }

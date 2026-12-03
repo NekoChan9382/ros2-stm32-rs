@@ -15,10 +15,12 @@ panic-halt = "1"
 panic-probe = { version = "0.3", features = ["print-defmt"] }
 
 embassy-executor = { version = "0.10.0", features = ["defmt", "executor-interrupt", "executor-thread", "platform-cortex-m"] }
+embassy-futures = "0.1.2"
 embassy-net = { version = "0.9.1", default-features = false, features = ["defmt", "medium-ethernet", "multicast", "proto-ipv4", "udp"] }
 embassy-stm32 = { version = "0.6.0", features = ["chrono", "defmt", "exti", "memory-x", "single-bank", "stm32f767zi", "time-driver-tim4", "unstable-pac"] }
 embassy-sync = { version = "0.8.0", features = ["defmt"] }
 embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }
+
 static_cell = "2.1"
 
 [dev-dependencies]

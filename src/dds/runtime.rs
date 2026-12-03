@@ -5,7 +5,6 @@ use core::{future::Future, pin::Pin};
 use dust_dds::infrastructure::time::Time;
 use dust_dds::runtime::{Clock, DdsRuntime, Spawner, TaskHandle, Timer};
 use embassy_executor::SendSpawner;
-use embassy_time::Duration as EmbassyDuration;
 use embassy_time::Instant;
 
 #[derive(Clone, Copy)]
