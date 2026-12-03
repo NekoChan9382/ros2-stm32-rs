@@ -109,10 +109,16 @@ pub struct UdpParticipantFactory {
     io: SharedTransportIo,
 }
 
+impl UdpParticipantFactory {
+    pub fn new(ip: Ipv4Addr, io: SharedTransportIo) -> Self {
+        Self { ip, io }
+    }
+}
+
 impl TransportParticipantFactory for UdpParticipantFactory {
     fn create_participant(
         &self,
-        domain_id: i32,
+        _domain_id: i32,
         data_receiver: TransportDataReceiver,
     ) -> RtpsTransportParticipant {
         cortex_m::interrupt::free(|cs| {

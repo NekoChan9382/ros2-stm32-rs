@@ -10,7 +10,10 @@ use core::mem::MaybeUninit;
 use core::net::Ipv4Addr;
 use cortex_m::interrupt::Mutex;
 use defmt_rtt as _;
+use dust_dds::dds_async::configuration::DustDdsConfiguration;
 use dust_dds::dds_async::domain_participant_factory::DomainParticipantFactoryAsync;
+use dust_dds::dds_async::domain_participant_listener::DomainParticipantListener;
+use dust_dds::infrastructure::qos::QosKind;
 use embassy_executor::Spawner;
 use embassy_net::udp::RecvError;
 use embassy_net::{Config, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4};
@@ -30,11 +33,15 @@ use udp_transport::{MAX_PAYLOAD, SOCKET_COUNT, UdpBuffer, setup_socket};
 use dds::io::MessageWriter;
 use dds::io::SharedTransportIo;
 
-use crate::dds::io::TransportIo;
+use crate::dds::io::{TransportIo, UdpParticipantFactory};
+use crate::dds::runtime::EmbassyDdsRuntime;
 
 const IP_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const SRC_MAC: [u8; 6] = [0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
 const SEED: u64 = 0x1234_5678;
+
+const APP_ID: [u8; 4] = [0, 0, 0, 1];
+const HOST_ID: [u8; 4] = IP_ADDRESS.octets();
 
 const HEAP_SIZE: usize = 64 * 1024;
 
@@ -50,12 +57,22 @@ struct HeapMemory([MaybeUninit<u8>; HEAP_SIZE]);
 
 static mut HEAP_MEMORY: HeapMemory = HeapMemory([MaybeUninit::uninit(); HEAP_SIZE]);
 
+struct NoListener;
+impl DomainParticipantListener for NoListener {}
+
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     defmt::info!("Boot: entered main");
     unsafe { HEAP.init((&raw mut HEAP_MEMORY).cast::<u8>() as usize, HEAP_SIZE) }
 
     let io: SharedTransportIo = Arc::new(Mutex::new(RefCell::new(TransportIo::new())));
+    let factory = UdpParticipantFactory::new(IP_ADDRESS, io);
+    let runtime = EmbassyDdsRuntime::new(spawner.make_send());
+    let config = DustDdsConfiguration::default();
+    let domain = DomainParticipantFactoryAsync::new(runtime, APP_ID, HOST_ID, factory, config);
+    let participant = domain.create_participant(0, QosKind::Default, None::<NoListener>, &[]);
+    defmt::info!("Participant initialized");
+
     let peripherals = peripherals::init();
     let ethernet = setup_ethernet(peripherals, ETH_QUEUE.init_with(PacketQueue::new), SRC_MAC);
     let config = Config::ipv4_static(StaticConfigV4 {
@@ -63,6 +80,7 @@ async fn main(spawner: Spawner) {
         gateway: None,
         dns_servers: Default::default(),
     });
+
     let (stack, runner) = embassy_net::new(
         ethernet,
         config,
