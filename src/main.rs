@@ -3,12 +3,15 @@
 
 extern crate alloc;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
 use core::net::Ipv4Addr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use cortex_m::interrupt::Mutex;
 use defmt_rtt as _;
 use dust_dds::dds_async::configuration::DustDdsConfiguration;
@@ -37,9 +40,13 @@ mod peripherals;
 mod udp_transport;
 
 use peripherals::{EthDevice, setup_ethernet};
-use udp_transport::{MAX_PAYLOAD, SOCKET_COUNT, UdpBuffer, setup_socket};
+use udp_transport::{
+    DISCOVERY_UNICAST_RX_SIZE, DdsSocketBuffers, MAX_PAYLOAD, SOCKET_COUNT, setup_socket,
+};
 
-use crate::dds::io::{SharedTransportIo, TransportIo, UdpParticipantFactory, next_tx};
+use crate::dds::io::{
+    MessageWriter, SharedTransportIo, TransportIo, UdpParticipantFactory, next_tx,
+};
 use crate::dds::runtime::EmbassyDdsRuntime;
 
 const IP_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
@@ -49,7 +56,7 @@ const SEED: u64 = 0x1234_5678;
 const APP_ID: [u8; 4] = [0, 0, 0, 1];
 const HOST_ID: [u8; 4] = IP_ADDRESS.octets();
 
-const HEAP_SIZE: usize = 64 * 1024;
+const HEAP_SIZE: usize = 128 * 1024;
 
 static SOCKET_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -58,7 +65,32 @@ static ETH_QUEUE: StaticCell<PacketQueue<4, 4>> = StaticCell::new();
 static NET_RESOURCES: StaticCell<StackResources<SOCKET_COUNT>> = StaticCell::new();
 
 #[global_allocator]
-static HEAP: LlffHeap = LlffHeap::empty();
+static HEAP: MeasuredHeap = MeasuredHeap {
+    inner: LlffHeap::empty(),
+    peak: AtomicUsize::new(0),
+};
+
+struct MeasuredHeap {
+    inner: LlffHeap,
+    peak: AtomicUsize,
+}
+
+// SAFETY: Allocation and deallocation use the same LlffHeap and its layout contract.
+unsafe impl GlobalAlloc for MeasuredHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        cortex_m::interrupt::free(|_| {
+            let ptr = unsafe { self.inner.alloc(layout) };
+            if !ptr.is_null() {
+                self.peak.fetch_max(self.inner.used(), Ordering::Relaxed);
+            }
+            ptr
+        })
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { self.inner.dealloc(ptr, layout) }
+    }
+}
 
 #[repr(C, align(8))]
 struct HeapMemory([MaybeUninit<u8>; HEAP_SIZE]);
@@ -68,7 +100,15 @@ static mut HEAP_MEMORY: HeapMemory = HeapMemory([MaybeUninit::uninit(); HEAP_SIZ
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     defmt::info!("Boot: entered main");
-    unsafe { HEAP.init((&raw mut HEAP_MEMORY).cast::<u8>() as usize, HEAP_SIZE) }
+    unsafe {
+        HEAP.inner
+            .init((&raw mut HEAP_MEMORY).cast::<u8>() as usize, HEAP_SIZE)
+    }
+    defmt::info!(
+        "Heap reserved={} B, available={} B",
+        HEAP_SIZE,
+        HEAP.inner.free()
+    );
 
     let peripherals = peripherals::init();
     let ethernet = setup_ethernet(peripherals, ETH_QUEUE.init_with(PacketQueue::new), SRC_MAC);
@@ -109,8 +149,14 @@ async fn main(spawner: Spawner) {
 #[embassy_executor::task]
 async fn monitor_discovered_participants(participant: DomainParticipantAsync) {
     let mut previous = None;
+    let mut previous_heap_peak = 0;
 
     loop {
+        let peak = HEAP.peak.load(Ordering::Relaxed);
+        if peak != previous_heap_peak {
+            defmt::info!("Heap used={} B, peak={} B", HEAP.inner.used(), peak);
+            previous_heap_peak = peak;
+        }
         match participant.get_discovered_participants().await {
             Ok(mut discovered) => {
                 discovered.sort_unstable();
@@ -160,15 +206,15 @@ async fn network_task(
 ) {
     stack.wait_link_up().await;
     stack.wait_config_up().await;
-    let mut buffers = [UdpBuffer::new(); SOCKET_COUNT];
+    let mut buffers = DdsSocketBuffers::new();
     let sockets = setup_socket(stack, &mut buffers);
     signal.signal(());
     defmt::info!("DDS UDP sockets ready");
 
     join::join4(
-        forward_udp_rx(&sockets.discovery_multicast),
-        forward_udp_rx(&sockets.discovery_unicast),
-        forward_udp_rx(&sockets.user_unicast),
+        forward_udp_rx::<MAX_PAYLOAD>(&sockets.discovery_multicast),
+        forward_udp_rx::<DISCOVERY_UNICAST_RX_SIZE>(&sockets.discovery_unicast),
+        forward_udp_rx::<MAX_PAYLOAD>(&sockets.user_unicast),
         forward_udp_tx(&sockets.discovery_unicast, &io, stack),
     )
     .await;
@@ -196,18 +242,22 @@ async fn forward_udp_tx(socket: &UdpSocket<'_>, io: &SharedTransportIo, stack: S
     }
 }
 
-async fn forward_udp_rx(socket: &UdpSocket<'_>) {
+async fn forward_udp_rx<const RX_SIZE: usize>(socket: &UdpSocket<'_>) {
     let local_port = socket.endpoint().port;
-    let mut buf = [0u8; MAX_PAYLOAD];
+    let mut buf = [0u8; RX_SIZE];
+    let mut largest_rx = MAX_PAYLOAD;
     loop {
         match socket.recv_from(&mut buf).await {
             Ok((len, peer)) => {
-                //  defmt::info!(
-                //     "UDP RX port={} from={} len={}",
-                //    local_port,
-                //   peer.endpoint,
-                //  len
-                //);
+                if len > largest_rx {
+                    defmt::info!(
+                        "UDP RX port={} from={} len={}",
+                        local_port,
+                        peer.endpoint,
+                        len
+                    );
+                    largest_rx = len;
+                }
                 let packet = buf[..len].to_vec();
                 if DDS_RX.try_send(packet).is_err() {
                     defmt::warn!("DDS RX queue full");
@@ -269,5 +319,51 @@ async fn reader_task(participant: DomainParticipantAsync) {
         }
 
         Timer::after_millis(100).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn writer_task(participant: DomainParticipantAsync, io: SharedTransportIo) {
+    let topic = participant
+        .create_topic::<StringMsg>(
+            "rt/chatter",
+            "example_interfaces::msg::dds_::String_",
+            QosKind::Default,
+            NO_LISTENER,
+            NO_STATUS,
+        )
+        .await
+        .expect("Topic creation failed");
+    let publisher = participant
+        .create_publisher(QosKind::Default, NO_LISTENER, NO_STATUS)
+        .await
+        .expect("Subsciber creation failed");
+
+    let writer = publisher
+        .create_datawriter::<StringMsg>(&topic, QosKind::Default, NO_LISTENER, NO_STATUS)
+        .await
+        .expect("Reader creation failed");
+    defmt::info!("DDS Reader Ready");
+
+    let mut count = 0;
+
+    let mut previous_matches = None;
+    loop {
+        if let Ok(writers) = writer.get_matched_subscriptions().await {
+            let count = writers.len();
+            if previous_matches != Some(count) {
+                defmt::info!("DDS matched readers: {}", count);
+                previous_matches = Some(count);
+            }
+        }
+        let msg = StringMsg {
+            data: format!("Hello From STM32: {}", count),
+        };
+        if let Err(err) = writer.write(msg, None).await {
+            defmt::warn!("DDS write failed: {:?}", defmt::Debug2Format(&err));
+        }
+        count += 1;
+
+        Timer::after_millis(1000).await;
     }
 }

@@ -944,6 +944,7 @@ dependencies = [
  "heapless",
  "panic-halt",
  "panic-probe",
+ "smoltcp",
  "static_cell",
 ]
 
