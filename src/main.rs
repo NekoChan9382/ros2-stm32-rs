@@ -17,7 +17,6 @@ use defmt_rtt as _;
 use dust_dds::dds_async::configuration::DustDdsConfiguration;
 use dust_dds::dds_async::domain_participant::DomainParticipantAsync;
 use dust_dds::dds_async::domain_participant_factory::DomainParticipantFactoryAsync;
-use dust_dds::dds_async::domain_participant_listener::DomainParticipantListener;
 use dust_dds::infrastructure::error::DdsError;
 use dust_dds::infrastructure::qos::QosKind;
 use dust_dds::infrastructure::{listener::NO_LISTENER, status::NO_STATUS, type_support::DdsType};
@@ -44,9 +43,7 @@ use udp_transport::{
     DISCOVERY_UNICAST_RX_SIZE, DdsSocketBuffers, MAX_PAYLOAD, SOCKET_COUNT, setup_socket,
 };
 
-use crate::dds::io::{
-    MessageWriter, SharedTransportIo, TransportIo, UdpParticipantFactory, next_tx,
-};
+use crate::dds::io::{SharedTransportIo, TransportIo, UdpParticipantFactory, next_tx};
 use crate::dds::runtime::EmbassyDdsRuntime;
 
 const IP_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
@@ -142,7 +139,7 @@ async fn main(spawner: Spawner) {
     defmt::info!("Participant initialized");
 
     spawner.spawn(dds_rx_task(Arc::clone(&io)).unwrap());
-    spawner.spawn(reader_task(participant.clone()).unwrap());
+    spawner.spawn(writer_task(participant.clone()).unwrap());
     spawner.spawn(monitor_discovered_participants(participant).unwrap());
 }
 
@@ -323,7 +320,7 @@ async fn reader_task(participant: DomainParticipantAsync) {
 }
 
 #[embassy_executor::task]
-async fn writer_task(participant: DomainParticipantAsync, io: SharedTransportIo) {
+async fn writer_task(participant: DomainParticipantAsync) {
     let topic = participant
         .create_topic::<StringMsg>(
             "rt/chatter",
@@ -337,13 +334,13 @@ async fn writer_task(participant: DomainParticipantAsync, io: SharedTransportIo)
     let publisher = participant
         .create_publisher(QosKind::Default, NO_LISTENER, NO_STATUS)
         .await
-        .expect("Subsciber creation failed");
+        .expect("Publisher creation failed");
 
     let writer = publisher
         .create_datawriter::<StringMsg>(&topic, QosKind::Default, NO_LISTENER, NO_STATUS)
         .await
-        .expect("Reader creation failed");
-    defmt::info!("DDS Reader Ready");
+        .expect("Writer creation failed");
+    defmt::info!("DDS Writer Ready");
 
     let mut count = 0;
 

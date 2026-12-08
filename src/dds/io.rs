@@ -105,12 +105,6 @@ impl MessageWriter {
             io,
         }
     }
-    pub fn write(&mut self, len: usize, locators: &[Locator]) {
-        self.write_message(len, locators);
-    }
-    pub fn buffer_mut(&mut self) -> &mut [u8] {
-        self.write_buffer_mut()
-    }
 }
 
 pub struct UdpParticipantFactory {
