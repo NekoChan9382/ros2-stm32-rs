@@ -34,9 +34,7 @@ use embedded_alloc::LlffHeap;
 use panic_probe as _;
 use static_cell::StaticCell;
 
-mod dds;
 mod peripherals;
-mod udp_transport;
 
 use peripherals::{EthDevice, setup_ethernet};
 use udp_transport::{
