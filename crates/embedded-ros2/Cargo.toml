@@ -1,21 +1,24 @@
 [package]
-name = "embedded-ros2"
+name = "embassy-ros2"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
-dust_dds = { version = "0.16.0", default-features = false }
-embedded-alloc = { version = "0.7.0", default-features = false, features = ["llff"] }
-heapless = { version = "0.9.3", default-features = false }
+[features]
+default = []
+defmt = ["dep:defmt"]
 
+[dependencies]
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+dust_dds = { version = "0.16.0", default-features = false }
 embassy-executor = { version = "0.10.0", features = ["defmt", "executor-interrupt", "executor-thread", "platform-cortex-m"] }
 embassy-futures = "0.1.2"
 embassy-net = { version = "0.9.1", default-features = false, features = ["defmt", "medium-ethernet", "multicast", "proto-ipv4", "udp"] }
-embassy-stm32 = { version = "0.6.0", features = ["chrono", "defmt", "exti", "memory-x", "single-bank", "stm32f767zi", "time-driver-tim4", "unstable-pac"] }
 embassy-sync = { version = "0.8.0", features = ["defmt"] }
 embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }
+heapless = { version = "0.9.3", default-features = false }
 smoltcp = { version = "0.13.1", default-features = false, features = ["proto-ipv4-fragmentation", "reassembly-buffer-count-2", "reassembly-buffer-size-8192"] }
 
-static_cell = "2.1"
+defmt = { version = "0.3", optional = true }
 
 [dev-dependencies]
