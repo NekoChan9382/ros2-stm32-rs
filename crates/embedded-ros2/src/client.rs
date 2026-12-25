@@ -24,7 +24,7 @@ use crate::{
         runtime::EmbassyDdsRuntime,
         topic::Topic,
     },
-    udp_transport::network_task,
+    udp_transport::{DdsSocketBuffers, dds_rx_task, network_task},
 };
 use cortex_m::interrupt::Mutex;
 
@@ -48,13 +48,14 @@ where
 static SOCKET_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 impl Client {
-    pub async fn spawn<'a>(
+    pub async fn spawn(
         stack: Stack<'static>,
         spawner: Spawner,
-        config: Config<'a>,
+        config: Config<'_>,
+        buffers: &'static mut DdsSocketBuffers,
     ) -> Result<Self, DdsError> {
         let io: SharedTransportIo = Arc::new(Mutex::new(RefCell::new(TransportIo::new())));
-        spawner.spawn(network_task(stack, &SOCKET_READY, Arc::clone(&io)).unwrap());
+        spawner.spawn(network_task(stack, &SOCKET_READY, Arc::clone(&io), buffers).unwrap());
 
         // Wait until socket is ready
         SOCKET_READY.wait().await;
@@ -72,6 +73,7 @@ impl Client {
         let participant = domain
             .create_participant(config.domain_id, config.qos, config.a_listener, config.mask)
             .await?;
+        spawner.spawn(dds_rx_task(Arc::clone(&io)).unwrap());
         Ok(Self { participant })
     }
 

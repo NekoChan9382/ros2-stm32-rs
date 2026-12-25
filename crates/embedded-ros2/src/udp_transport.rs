@@ -110,11 +110,11 @@ pub(crate) async fn network_task(
     stack: Stack<'static>,
     signal: &'static Signal<CriticalSectionRawMutex, ()>,
     io: SharedTransportIo,
+    buffers: &'static mut DdsSocketBuffers,
 ) {
     stack.wait_link_up().await;
     stack.wait_config_up().await;
-    let mut buffers = DdsSocketBuffers::new();
-    let sockets = setup_socket(stack, &mut buffers);
+    let sockets = setup_socket(stack, buffers);
     signal.signal(());
 
     info!("DDS UDP sockets ready");
@@ -126,6 +126,17 @@ pub(crate) async fn network_task(
         forward_udp_tx(&sockets.discovery_unicast, &io, stack),
     )
     .await;
+}
+
+#[embassy_executor::task]
+pub(crate) async fn dds_rx_task(io: SharedTransportIo) {
+    loop {
+        let packet = DDS_RX.receive().await;
+        let receiver = cortex_m::interrupt::free(|cs| io.borrow(cs).borrow_mut().receiver.clone());
+        if let Some(receiver) = receiver {
+            receiver.receive_message(packet.into()).await;
+        }
+    }
 }
 
 async fn forward_udp_tx(socket: &UdpSocket<'_>, io: &SharedTransportIo, stack: Stack<'_>) {
