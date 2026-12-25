@@ -3,20 +3,16 @@ use dust_dds::{
     dds_async::{
         configuration::DustDdsConfiguration, domain_participant::DomainParticipantAsync,
         domain_participant_factory::DomainParticipantFactoryAsync,
-        domain_participant_listener::DomainParticipantListener, publisher::PublisherAsync,
-        subscriber::SubscriberAsync,
+        domain_participant_listener::DomainParticipantListener, topic_listener::TopicListener,
     },
     infrastructure::{
         error::DdsError,
-        qos::{DomainParticipantQos, QosKind},
+        qos::{DomainParticipantQos, QosKind, TopicQos},
         status::StatusKind,
     },
 };
 use embassy_executor::Spawner;
-use embassy_net::{
-    IpEndpoint, Stack,
-    udp::{RecvError, UdpSocket},
-};
+use embassy_net::Stack;
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 
 use core::{cell::RefCell, net::Ipv4Addr};
@@ -25,6 +21,7 @@ use crate::{
     dds::{
         io::{SharedTransportIo, TransportIo, UdpParticipantFactory},
         runtime::EmbassyDdsRuntime,
+        topic::Topic,
     },
     udp_transport::network_task,
 };
@@ -32,9 +29,8 @@ use cortex_m::interrupt::Mutex;
 
 pub struct Client {
     participant: DomainParticipantAsync,
-    publisher: PublisherAsync,
-    subscriber: SubscriberAsync,
 }
+
 pub struct Config<'a, L = ()>
 where
     L: DomainParticipantListener + Send + 'static,
@@ -75,10 +71,20 @@ impl Client {
         let participant = domain
             .create_participant(config.domain_id, config.qos, config.a_listener, config.mask)
             .await?;
-        Ok(Self {
-            participant,
-            publisher: (),
-            subscriber: (),
-        })
+        Ok(Self { participant })
+    }
+
+    pub async fn create_topic<T>(
+        &self,
+        topic_name: &str,
+        qos: QosKind<TopicQos>,
+        a_listener: Option<impl TopicListener + Send + 'static>,
+        mask: &[StatusKind],
+    ) -> Result<Topic<T>, DdsError> {
+        let topic = self
+            .participant
+            .create_topic(topic_name, type_name, qos, a_listener, mask)
+            .await?;
+        Ok(Topic::<T>::new(topic))
     }
 }
