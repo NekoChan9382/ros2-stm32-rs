@@ -20,6 +20,7 @@ use core::{cell::RefCell, net::Ipv4Addr};
 use crate::{
     dds::{
         io::{SharedTransportIo, TransportIo, UdpParticipantFactory},
+        message::RosMessage,
         runtime::EmbassyDdsRuntime,
         topic::Topic,
     },
@@ -74,16 +75,17 @@ impl Client {
         Ok(Self { participant })
     }
 
-    pub async fn create_topic<T>(
+    pub async fn create_topic<T: RosMessage>(
         &self,
         topic_name: &str,
         qos: QosKind<TopicQos>,
         a_listener: Option<impl TopicListener + Send + 'static>,
         mask: &[StatusKind],
     ) -> Result<Topic<T>, DdsError> {
+        let type_name = T::dds_type_name()?;
         let topic = self
             .participant
-            .create_topic(topic_name, type_name, qos, a_listener, mask)
+            .create_topic::<T>(topic_name, &type_name, qos, a_listener, mask)
             .await?;
         Ok(Topic::<T>::new(topic))
     }

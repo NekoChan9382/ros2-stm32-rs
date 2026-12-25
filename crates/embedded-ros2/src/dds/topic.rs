@@ -13,14 +13,14 @@ use dust_dds::{
     },
 };
 
-use crate::dds::{publisher::Publisher, subscriber::Subscriber};
+use crate::dds::{message::RosMessage, publisher::Publisher, subscriber::Subscriber};
 
-pub struct Topic<T> {
+pub struct Topic<T: RosMessage> {
     inner: TopicAsync,
     _marker: PhantomData<T>,
 }
 
-impl<T> Topic<T> {
+impl<T: RosMessage> Topic<T> {
     pub fn new(inner: TopicAsync) -> Self {
         Self {
             inner,

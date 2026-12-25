@@ -77,7 +77,7 @@ impl WriteMessage for MessageWriter {
     }
     fn write_message(&mut self, len: usize, locators: &[Locator]) {
         let Some(payload) = self.buffer.get(..len) else {
-            defmt::warn!("out of range");
+            warn!("out of range");
             return;
         };
         for locator in locators {
@@ -92,7 +92,7 @@ impl WriteMessage for MessageWriter {
             if res.is_ok() {
                 DDS_TX_READY.signal(());
             } else {
-                defmt::warn!("DDS TX queue full");
+                warn!("DDS TX queue full");
             }
         }
     }
